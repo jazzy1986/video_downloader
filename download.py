@@ -9,6 +9,7 @@ Usage:
 
 import argparse
 import json
+import os
 import sys
 
 if sys.stdout is not None:
@@ -52,6 +53,36 @@ def find_ffmpeg():
         if sibling.exists():
             return str(sibling)
     return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+# Google Drive File Stream (and NTFS generally) caps filename components at
+# 255 UTF-16 units, but the Drive mount enforces ~255 UTF-8 *bytes* and rejects
+# longer names with Errno 22. yt-dlp's outtmpl precision truncates characters,
+# not bytes, so a CJK-heavy title can be 3x over the byte limit. Patch
+# prepare_filename to byte-truncate the stem, leaving headroom for the
+# ".f<id>v.mp4.part" suffixes yt-dlp appends during fragment downloads.
+_NAME_BYTE_CAP = 190
+
+
+def _utf8_truncate(s, limit):
+    if len(s.encode("utf-8")) <= limit:
+        return s
+    return s.encode("utf-8")[:limit].decode("utf-8", errors="ignore").rstrip(" .")
+
+
+_orig_prepare_filename = YoutubeDL.prepare_filename
+
+
+def _prepare_filename_bytesafe(self, info, *args, **kwargs):
+    path = _orig_prepare_filename(self, info, *args, **kwargs)
+    parent, name = os.path.split(path)
+    stem, ext = os.path.splitext(name)
+    stem = _utf8_truncate(stem, _NAME_BYTE_CAP - len(ext.encode("utf-8")))
+    fixed = stem + ext
+    return os.path.join(parent, fixed) if parent else fixed
+
+
+YoutubeDL.prepare_filename = _prepare_filename_bytesafe
 
 
 class Logger:
