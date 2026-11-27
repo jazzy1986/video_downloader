@@ -72,7 +72,11 @@ class App(tk.Tk):
         entry = ttk.Entry(top, textvariable=self.url_var)
         entry.pack(fill="x", pady=(2, 6))
         entry.bind("<Return>", lambda e: self.add_input())
-        ttk.Button(top, text="Add", command=self.add_input).pack(anchor="e")
+        addbtns = ttk.Frame(top)
+        addbtns.pack(anchor="e")
+        ttk.Button(addbtns, text="Convert Video", command=self.convert_video).pack(side="right")
+        ttk.Button(addbtns, text="Add files...", command=self.add_files).pack(side="right", padx=(0, 4))
+        ttk.Button(addbtns, text="Add", command=self.add_input).pack(side="right", padx=(0, 4))
 
         preview_box = ttk.LabelFrame(top, text="Preview", padding=4)
         preview_box.pack(fill="x", pady=4)
@@ -138,11 +142,54 @@ class App(tk.Tk):
         if not text:
             return
         self.url_var.set("")
-        if text.startswith(("http://", "https://")):
-            self._add_row(text)
+        if text.startswith(("http://", "https://")) or dl.is_local_media(text):
+            self._add_row(text.strip('"'))
             return
         self.set_status(f"Searching: {text}")
         threading.Thread(target=self._search, args=(text,), daemon=True).start()
+
+    MEDIA_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4a", ".wav", ".flac"}
+
+    def add_files(self):
+        paths = filedialog.askopenfilenames(
+            title="Select media files to convert",
+            filetypes=[("Media files", " ".join(f"*{e}" for e in sorted(self.MEDIA_EXTS))),
+                       ("All files", "*.*")])
+        for p in paths:
+            self._add_row(p)
+        if paths and not self.audio_var.get():
+            self.audio_var.set(True)
+
+    def convert_video(self):
+        """Pick video files and convert them to mp3 immediately (no queue)."""
+        paths = filedialog.askopenfilenames(
+            title="Select video files to convert to mp3",
+            filetypes=[("Video files", "*.mp4 *.mkv *.webm *.mov *.avi"),
+                       ("All files", "*.*")])
+        if not paths:
+            return
+        if self.busy:
+            messagebox.showinfo("Busy", "A download is already running.")
+            return
+        out = self.out_var.get() or str(DEFAULT_OUT)
+        self.busy = True
+        threading.Thread(target=self._convert_worker,
+                         args=(list(paths), out), daemon=True).start()
+
+    def _convert_worker(self, paths, out):
+        failed = []
+        for i, p in enumerate(paths, 1):
+            self.q.put(("status", f"Converting {i}/{len(paths)}: {Path(p).name}"))
+            try:
+                dl.convert_to_mp3(p, out)
+            except Exception as e:
+                failed.append((p, str(e)))
+        self.busy = False
+        if failed:
+            self.q.put(("error", f"{len(failed)} conversion(s) failed:\n\n"
+                        + "\n\n".join(f"{u}\n{err[:300]}" for u, err in failed)))
+        else:
+            self.q.put(("status", f"Done — converted {len(paths)} file(s) to mp3"))
 
     def _search(self, query):
         try:

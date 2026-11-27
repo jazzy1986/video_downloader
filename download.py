@@ -3,6 +3,7 @@
 Usage:
     python download.py <url> [url ...]
     python download.py <url> --audio-only        # extract audio as mp3
+    python download.py video.mp4 --audio-only    # convert a local file to mp3
     python download.py <url> -o D:/videos        # output directory
     python download.py --batch urls.txt          # read urls from a file
 """
@@ -10,6 +11,7 @@ Usage:
 import argparse
 import json
 import os
+import subprocess
 import sys
 
 if sys.stdout is not None:
@@ -127,6 +129,25 @@ def confirm(ydl, query, assume_yes):
     return None
 
 
+def convert_to_mp3(src, out_dir="downloads"):
+    """Extract audio from a local media file as mp3 at 192 kbps."""
+    src = Path(src)
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    out = Path(out_dir) / (src.stem + ".mp3")
+    cmd = [find_ffmpeg(), "-y", "-i", str(src), "-vn",
+           "-codec:a", "libmp3lame", "-b:a", "192k", str(out)]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip().splitlines()[-1]
+                           if proc.stderr.strip() else "ffmpeg failed")
+    return out
+
+
+def is_local_media(s):
+    s = s.strip().strip('"')
+    return os.path.isfile(s) and not s.startswith(("http://", "https://"))
+
+
 def build_opts(out_dir="downloads", audio_only=False, quality=None,
                progress_hook=None):
     opts = {
@@ -176,6 +197,18 @@ def download(urls, out_dir="downloads", audio_only=False, quality=None,
             if item_hook:
                 item_hook(i, len(urls), url)
             try:
+                if is_local_media(url):
+                    path = url.strip().strip('"')
+                    if not audio_only:
+                        print(f"  skipped local file (use --audio-only): {path}\n")
+                        continue
+                    print(f"  converting: {path}")
+                    out = convert_to_mp3(path, out_dir)
+                    print(f"  done -> {out}")
+                    if progress_hook:
+                        progress_hook({"status": "finished",
+                                       "filename": str(out)})
+                    continue
                 if not url.startswith(("http://", "https://")):
                     url = confirm(ydl, url, assume_yes)
                     if not url:
@@ -204,7 +237,7 @@ def main():
     p.add_argument("--version", action="version",
                    version=f"%(prog)s {__version__}")
     p.add_argument("urls", nargs="*",
-                   help="video URL(s), or a search term (non-URL input searches YouTube)")
+                   help="video URL(s), local media file(s) to convert, or a search term")
     p.add_argument("--batch", metavar="FILE", help="text file with one URL per line")
     p.add_argument("-o", "--out", default="downloads", help="output directory")
     p.add_argument("--audio-only", action="store_true", help="extract audio as mp3")
