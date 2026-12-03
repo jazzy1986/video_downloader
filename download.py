@@ -3,7 +3,7 @@
 Usage:
     python download.py <url> [url ...]
     python download.py <url> --audio-only        # extract audio as mp3
-    python download.py video.mp4 --audio-only    # convert a local file to mp3
+    python download.py video.mp4                 # convert a local file to mp3
     python download.py <url> -o D:/videos        # output directory
     python download.py --batch urls.txt          # read urls from a file
 """
@@ -11,8 +11,10 @@ Usage:
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
+import threading
 
 if sys.stdout is not None:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -129,18 +131,123 @@ def confirm(ydl, query, assume_yes):
     return None
 
 
-def convert_to_mp3(src, out_dir="downloads"):
-    """Extract audio from a local media file as mp3 at 192 kbps."""
+_DURATION_RE = re.compile(r"Duration: (\d+):(\d+):([\d.]+)")
+
+# ffmpeg is a console-subsystem exe: when the GUI runs under pythonw (no
+# console), Windows allocates a fresh console window per spawn. Suppress it.
+if sys.platform == "win32":
+    _SI = subprocess.STARTUPINFO()
+    _SI.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    _HIDE = {"startupinfo": _SI, "creationflags": subprocess.CREATE_NO_WINDOW}
+else:
+    _HIDE = {}
+
+
+def _last_line(text):
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    return lines[-1] if lines else ""
+
+
+def _media_duration(path):
+    """Duration in seconds parsed from the `ffmpeg -i` banner, or None."""
+    try:
+        proc = subprocess.run([find_ffmpeg(), "-hide_banner", "-i", str(path)],
+                              capture_output=True, text=True, timeout=30, **_HIDE)
+        m = _DURATION_RE.search(proc.stderr or "")
+        if m:
+            h, mnt, s = m.groups()
+            return int(h) * 3600 + int(mnt) * 60 + float(s)
+    except Exception:
+        pass
+    return None
+
+
+def _run_ffmpeg(cmd, src, out, progress_hook):
+    """Run an ffmpeg command, feeding 0-100 progress to the hook if given."""
+    if not progress_hook:
+        proc = subprocess.run(cmd, capture_output=True, text=True, **_HIDE)
+        if proc.returncode != 0:
+            raise RuntimeError(_last_line(proc.stderr) or "ffmpeg failed")
+        return out
+
+    duration = _media_duration(src)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, encoding="utf-8", errors="replace", **_HIDE)
+    err_tail = []
+    state = {}
+
+    def _drain():
+        for line in proc.stderr:
+            err_tail.append(line)
+            # Backup duration source: the converting ffmpeg prints the input
+            # duration in its banner before encoding starts.
+            if "duration" not in state:
+                m = _DURATION_RE.search(line)
+                if m:
+                    h, mnt, s = m.groups()
+                    state["duration"] = int(h) * 3600 + int(mnt) * 60 + float(s)
+
+    drain = threading.Thread(target=_drain, daemon=True)
+    drain.start()
+    for line in proc.stdout:
+        if not line.startswith("out_time="):
+            continue
+        try:
+            h, mnt, s = line[9:].strip().split(":")
+            pos = int(h) * 3600 + int(mnt) * 60 + float(s)
+        except ValueError:
+            continue
+        dur = duration or state.get("duration")
+        pct = min(pos / dur * 100, 99.9) if dur else 0.0
+        progress_hook(pct)
+    proc.wait()
+    drain.join()
+    if proc.returncode != 0:
+        raise RuntimeError(_last_line("".join(err_tail)) or "ffmpeg failed")
+    progress_hook(100)
+    return out
+
+
+def _convert_cmd(src, out, progress_hook, *codec_args):
+    progress = ["-progress", "pipe:1", "-stats_period", "0.2"] if progress_hook else []
+    return [find_ffmpeg(), "-y", "-nostats", *progress, "-i", str(src),
+            *codec_args, str(out)]
+
+
+def convert_to_mp3(src, out_dir="downloads", progress_hook=None):
+    """Extract audio from a local media file as mp3 at 192 kbps.
+
+    progress_hook, when given, is called with a 0-100 percentage derived
+    from ffmpeg's output timestamps."""
     src = Path(src)
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     out = Path(out_dir) / (src.stem + ".mp3")
-    cmd = [find_ffmpeg(), "-y", "-i", str(src), "-vn",
-           "-codec:a", "libmp3lame", "-b:a", "192k", str(out)]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(proc.stderr.strip().splitlines()[-1]
-                           if proc.stderr.strip() else "ffmpeg failed")
-    return out
+    cmd = _convert_cmd(src, out, progress_hook,
+                       "-vn", "-codec:a", "libmp3lame", "-b:a", "192k")
+    return _run_ffmpeg(cmd, src, out, progress_hook)
+
+
+def convert_to_mp4(src, out_dir="downloads", progress_hook=None, crf=None):
+    """Convert a local video (e.g. mov) to mp4.
+
+    crf=None (default): remux with stream copy — fast and lossless — falling
+    back to a re-encode for codecs mp4 cannot hold. crf=18-28: always
+    re-encode to h264 at that quality (higher crf = smaller, lower quality).
+    Same progress_hook contract as convert_to_mp3."""
+    src = Path(src)
+    Path(out_dir).mkdir(parents=True, exist_ok=True)
+    out = Path(out_dir) / (src.stem + ".mp4")
+    if crf is None:
+        cmd = _convert_cmd(src, out, progress_hook,
+                           "-c", "copy", "-movflags", "+faststart")
+        try:
+            return _run_ffmpeg(cmd, src, out, progress_hook)
+        except RuntimeError:
+            crf = 23
+    cmd = _convert_cmd(src, out, progress_hook,
+                       "-c:v", "libx264", "-preset", "fast", "-crf", str(crf),
+                       "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart")
+    return _run_ffmpeg(cmd, src, out, progress_hook)
 
 
 def is_local_media(s):
@@ -158,6 +265,10 @@ def build_opts(out_dir="downloads", audio_only=False, quality=None,
         "progress_hooks": [progress_hook or cli_progress_hook],
         "postprocessors": [],
         "ffmpeg_location": find_ffmpeg(),
+        # YouTube requires sign-in cookies to pass its bot check, and a JS
+        # runtime (node >=22) plus yt-dlp-ejs to solve signature challenges.
+        "cookiesfrombrowser": ("firefox",),
+        "js_runtimes": {"node": {}},
     }
 
     if audio_only:
@@ -199,9 +310,6 @@ def download(urls, out_dir="downloads", audio_only=False, quality=None,
             try:
                 if is_local_media(url):
                     path = url.strip().strip('"')
-                    if not audio_only:
-                        print(f"  skipped local file (use --audio-only): {path}\n")
-                        continue
                     print(f"  converting: {path}")
                     out = convert_to_mp3(path, out_dir)
                     print(f"  done -> {out}")
